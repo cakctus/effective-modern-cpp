@@ -2540,7 +2540,7 @@ int main() {
 - Copy ctor генерируется только при отсутствии явного copy ctor, и **удаляется**, если объявлена move-операция. То же для copy assignment. Генерация copy-операций в классах с явным деструктором — **deprecated**.
 - Member function templates **никогда** не подавляют генерацию special member functions.
 
-# Chapter 4 Smart Pointers
+#  Smart Pointers
 <h1>Проблемы сырых указателей</h1>
 Почему raw pointer — это плохо:
 
@@ -4115,7 +4115,7 @@ int main() {
 // Оба:          0 инструкций во время выполнения программы.
 ```
 
-# Item 24: Отличай universal references от rvalue references
+# Item 24: Distinguish universal references from rvalue references
 
 ## Основная идея
 
@@ -4283,3 +4283,501 @@ auto timeFuncInvocation =
 - Если параметр шаблонной функции имеет тип `T&&` для выводимого типа `T`, либо объект объявлен через `auto&&` — перед тобой universal reference.
 - Если форма объявления не строго `type&&`, либо вывод типа отсутствует — `type&&` означает rvalue reference.
 - Universal reference ведёт себя как rvalue reference, если инициализирована rvalue-объектом, и как lvalue reference, если инициализирована lvalue-объектом.
+
+# Item 25: Use std::move on rvalue references, std::forward on universal references
+
+## Основная идея
+
+Правило простое:
+
+- **rvalue reference** → `std::move`
+- **universal reference** → `std::forward`
+
+Почему так: rvalue reference _всегда_ привязана к rvalue (объекту, который можно мувать), поэтому её можно кастовать в rvalue **безусловно**. Universal reference _иногда_ привязана к lvalue, поэтому кастовать в rvalue нужно **условно** — только если она была инициализирована rvalue.
+
+```cpp
+#include <iostream>
+#include <utility>
+
+// --------------------------------------------------
+// Функции, которые различают lvalue и rvalue
+// --------------------------------------------------
+void process(int& x)
+{
+    std::cout << "process(int&)  -> LVALUE, value = " << x << '\n';
+}
+
+void process(int&& x)
+{
+    std::cout << "process(int&&) -> RVALUE, value = " << x << '\n';
+}
+
+// --------------------------------------------------
+// Universal Reference
+// --------------------------------------------------
+template<typename T>
+void wrapper(T&& x)
+{
+    std::cout << "wrapper(): ";
+
+    // ВАЖНО:
+    // x внутри функции всегда является LVALUE,
+    // даже если в wrapper() передали RVALUE.
+    //
+    // Поэтому здесь std::forward<T>(x)
+    // восстанавливает исходную категорию:
+    //
+    // lvalue -> lvalue
+    // rvalue -> rvalue
+
+    //если коротчо то forward кастует в ориганальный тип который был передан
+    process(std::forward<T>(x));
+}
+
+// --------------------------------------------------
+// main
+// --------------------------------------------------
+
+int main()
+{
+    // ==============================================
+    // 1. LVALUE
+    // ==============================================
+    int a = 10;
+
+    std::cout << "1. Calling wrapper(a):\n";
+
+    wrapper(a);
+
+    // ==============================================
+    // 2. RVALUE
+    // ==============================================
+    std::cout << "\n2. Calling wrapper(20):\n";
+
+    wrapper(20);
+
+    // ==============================================
+    // 3. Явно превращаем LVALUE в RVALUE
+    // ==============================================
+    std::cout << "\n4. Calling wrapper(std::move(a)):\n";
+    
+    wrapper(std::move(a));
+
+    return 0;
+}
+```
+
+```cpp
+class Widget {
+public:
+    // rhs — rvalue reference → std::move
+    Widget(Widget&& rhs)
+        : name(std::move(rhs.name)),
+          p(std::move(rhs.p))
+    { }
+
+    // newName — universal reference → std::forward
+    template<typename T>
+    void setName(T&& newName)
+    { name = std::forward<T>(newName); }
+
+private:
+    std::string name;
+    std::shared_ptr<SomeDataStructure> p;
+};
+```
+
+## Нельзя путать
+
+| Ошибка                             | Последствие                                                 |
+| ---------------------------------- | ----------------------------------------------------------- |
+| `std::forward` на rvalue reference | Работает, но многословно, подвержено ошибкам, неидиоматично |
+| `std::move` на universal reference | **Опасно**: может молча «украсть» значение у lvalue         |
+
+Пример плохого кода:
+
+```cpp
+template<typename T>
+void setName(T&& newName)
+{ name = std::move(newName); }   // компилируется, но это bad, bad, bad!
+
+Widget w;
+auto n = getWidgetName();        // n — локальная переменная
+w.setName(n);                    // n перемещён в w!
+// значение n теперь неопределено
+```
+
+Вызывающий уверен, что `setName` только читает `n`, а на деле `n` вернулся пустым.
+
+## «А может, просто сделать две перегрузки?»
+
+```cpp
+class Widget {
+public:
+    void setName(const std::string& newName)   // для const lvalue
+    { name = newName; }
+
+    void setName(std::string&& newName)        // для rvalue
+    { name = std::move(newName); }
+};
+```
+
+Работает, но у такого подхода три минуса:
+
+1. **Больше кода** — две функции вместо одного шаблона.
+2. **Менее эффективно.** Для `w.setName("Adela Novak")`:
+    - universal reference: строковый литерал сразу идёт в `operator=` у `std::string`, временных объектов нет;
+    - перегрузки: создаётся временный `std::string` (конструктор) → move-присваивание → деструктор временного.
+3. **Не масштабируется** (самая серьёзная проблема): для `n` параметров нужно `2^n` перегрузок.
+
+Для функций с произвольным числом параметров перегрузки вообще невозможны — только universal references:
+
+```cpp
+template<class T, class... Args>
+shared_ptr<T> make_shared(Args&&... args);   // C++11
+
+template<class T, class... Args>
+unique_ptr<T> make_unique(Args&&... args);   // C++14
+```
+
+Внутри таких функций `std::forward` применяется к каждому параметру при передаче дальше.
+
+## Применяй move/forward только к последнему использованию
+
+Если объект нужен в функции несколько раз, нельзя двигать его раньше времени:
+
+```cpp
+template<typename T>
+void setSignText(T&& text)               // text — universal reference
+{
+    sign.setText(text);                  // используем, но НЕ меняем
+
+    auto now = std::chrono::system_clock::now();
+
+    signHistory.add(now, std::forward<T>(text));   // последнее использование → forward
+}
+```
+
+Для `std::move` то же самое. В редких случаях вместо него нужен `std::move_if_noexcept` (см. Item 14).
+
+## Возврат по значению
+
+Если функция возвращает по значению объект, привязанный к rvalue reference или universal reference — применяй `std::move` / `std::forward` в `return`.
+
+**rvalue reference + `std::move`:**
+
+```cpp
+Matrix operator+(Matrix&& lhs, const Matrix& rhs)
+{
+    lhs += rhs;
+    return std::move(lhs);   // lhs переместится в возвращаемое значение
+}
+// без std::move → lhs это lvalue → произойдёт КОПИРОВАНИЕ
+```
+
+Если у `Matrix` нет move-конструктора — ничего страшного, будет копирование. Если его добавят позже — код автоматически выиграет. Терять нечего.
+
+**universal reference + `std::forward`:**
+
+```cpp
+template<typename T>
+Fraction reduceAndCopy(T&& frac)
+{
+    frac.reduce();
+    return std::forward<T>(frac);   // rvalue → move, lvalue → copy
+}
+// без std::forward → frac всегда копируется
+```
+
+## Ловушка: не применяй std::move к локальным объектам при возврате
+
+Типичная «оптимизация», которая на деле вредит:
+
+```cpp
+Widget makeWidget()
+{
+    Widget w;
+    // ...
+    return std::move(w);   // НЕ ДЕЛАЙ ТАК!
+}
+```
+
+### Почему это плохо — RVO
+
+**RVO (Return Value Optimization)** — компилятор может сконструировать локальный объект сразу в памяти возвращаемого значения и вообще не копировать/не мувать. Условия:
+
+1. Тип локального объекта совпадает с типом возвращаемого значения.
+2. Возвращается именно сам локальный объект.
+
+```cpp
+Widget makeWidget()
+{
+    Widget w;
+    // ...
+    return w;   // оба условия выполнены → RVO, ничего не копируется
+}
+```
+
+В версии с `std::move(w)` возвращается уже **не объект, а ссылка на него** → условие 2 нарушено → RVO невозможна → компилятор обязан делать move.
+
+### А если компилятор не сделает RVO?
+
+Стандарт гарантирует: если условия RVO выполнены, но компилятор не стал делать elision, то возвращаемый объект **обязан трактоваться как rvalue**. То есть:
+
+```cpp
+return w;   // эквивалентно return std::move(w), если нет elision
+```
+
+То же самое для параметров, переданных по значению:
+
+```cpp
+Widget makeWidget(Widget w)   // параметр по значению
+{
+    // ...
+    return w;                 // компилятор обязан трактовать как rvalue
+}
+```
+
+**Итог:** `std::move` на возвращаемом локальном объекте ничем не помогает (компилятор и так обязан его мувать), но может помешать (блокирует RVO).
+
+`std::move` на локальной переменной бывает уместен, когда ты передаёшь её в функцию и больше не используешь — но не в `return`, который и так подходит под RVO.
+
+## Итоговая таблица
+
+|Ситуация|Что применять|
+|---|---|
+|Передаём rvalue reference дальше|`std::move`|
+|Передаём universal reference дальше|`std::forward<T>`|
+|Объект используется несколько раз|move/forward только на **последнем** использовании|
+|Возвращаем по значению rvalue reference|`return std::move(x);`|
+|Возвращаем по значению universal reference|`return std::forward<T>(x);`|
+|Возвращаем по значению локальный объект / by-value параметр|`return x;` (**без** move)|
+|`std::move` на universal reference|Никогда|
+|`std::forward` на rvalue reference|Избегать|
+
+## Вещи, которые нужно помнить
+
+- Применяй `std::move` к rvalue references и `std::forward` к universal references при **последнем** использовании каждой.
+- Делай то же самое для rvalue references и universal references, которые возвращаются из функций по значению.
+- **Никогда** не применяй `std::move` или `std::forward` к локальным объектам, если они иначе подходят под RVO.
+
+#  Item 26: Avoid overloading on universal references. (Избегайте перегрузки функций с универсальными ссылками)
+
+### 1. Исходная задача: `logAndAdd`
+
+Версия с `const std::string&` неэффективна: `name` всегда копируется в `names`.
+
+- lvalue: копия неизбежна.
+- rvalue `std::string`: можно было бы переместить, но происходит копирование.
+- строковый литерал: можно было бы создать строку прямо внутри контейнера, но создаётся временный `std::string`, а потом он копируется.
+
+```cpp
+// g++ -std=c++14 main.cpp -o main && ./main
+#include <iostream>
+#include <set>
+#include <string>
+#include <chrono>
+#include <utility>
+
+// Простой класс, который печатает, что с ним делают (создание / копия / перемещение).
+// Нужен только чтобы увидеть разницу между вариантами.
+struct Tracker {
+    std::string s;
+    Tracker(const char* c) : s(c) { std::cout << "    создан из литерала: " << s << "\n"; }
+    Tracker(const Tracker& o) : s(o.s) { std::cout << "    КОПИЯ: " << s << "\n"; }
+    Tracker(Tracker&& o) noexcept : s(std::move(o.s)) { std::cout << "    ПЕРЕМЕЩЕНИЕ: " << s << "\n"; }
+    bool operator<(const Tracker& o) const { return s < o.s; }
+};
+
+std::multiset<Tracker> names; // global data structure
+
+void log(std::chrono::system_clock::time_point, const char* what) {
+    std::cout << "  log: " << what << "\n";
+}
+
+// Версия 1: const& (как в начале Item 26)
+void logAndAdd_old(const Tracker& name)
+{
+    auto now = std::chrono::system_clock::now(); // get current time
+    log(now, "logAndAdd_old");                   // make log entry
+    
+    names.emplace(name);                         // всегда копия
+                                                 // создает элемент в нутри памяти контейнера
+                                                 // вызывает ctor copy или move Tracker в нутри контейрера
+}
+
+// Версия 2: универсальная ссылка + std::forward
+template<typename T>
+void logAndAdd(T&& name)
+{
+    auto now = std::chrono::system_clock::now();
+    log(now, "logAndAdd");
+    names.emplace(std::forward<T>(name));        // копия / move / создание на месте
+}
+
+// Перегрузка по индексу (из книги)
+Tracker nameFromIdx(int idx) { return Tracker("FromIdx"); }
+
+void logAndAdd(int idx)
+{
+    auto now = std::chrono::system_clock::now();
+    log(now, "logAndAdd(int)");
+    names.emplace(nameFromIdx(idx));
+}
+
+int main()
+{
+    // std::cout << "=== Версия 1: const& ===\n";
+    Tracker petName("Darla");
+    
+    std::cout << "lvalue:\n";   logAndAdd_old(petName);
+    std::cout << "rvalue:\n";   logAndAdd_old(Tracker("Persephone"));
+    std::cout << "литерал:\n";  logAndAdd_old("Patty Dog"); // const char [10]
+                                                            // компилятор создает сам временный обьект
+                                                            // потому что есть ctor Tracker(const Tracker& o)
+                                                            // implicit conversion
+
+    std::cout << "\n=== Версия 2: T&& ===\n";
+    std::cout << "lvalue:\n";   logAndAdd(petName);                   // копия
+    std::cout << "rvalue:\n";   logAndAdd(Tracker("Persephone"));     // перемещение
+    std::cout << "литерал:\n";  logAndAdd("Patty Dog");               // без копий и move
+
+    std::cout << "\n=== int-перегрузка ===\n";
+    logAndAdd(22);                                                    // вызовется int-версия
+
+    //Проблема из книги: раскомментируй - будет ошибка компиляции.
+    //short попадает в шаблон T&& (точное совпадение), а не в int (нужна промоция).
+    //short nameIdx = 5;
+    //logAndAdd(nameIdx);
+}
+```
+
+**Почему ошибка:**
+
+- Шаблон выводит `T = short`, это точное совпадение.
+- Для `int`-перегрузки нужно integral promotion.
+- Точное совпадение побеждает, поэтому вызывается шаблон.
+- Шаблон передаёт `short` в конструктор `std::string`, а такого конструктора нет, и получается ошибка компиляции.
+
+**Вывод:** функции с универсальными ссылками самые «жадные» в C++. Они дают точное совпадение почти для любого типа аргумента и перехватывают вызовы, рассчитанные на другие перегрузки.
+
+### 4. Особенно опасно: perfect-forwarding конструктор
+
+cpp
+
+```cpp
+class Person {
+public:
+template<typename T>
+explicit Person(T&& n) // perfect forwarding ctor;
+: name(std::forward<T>(n)) {} // initializes data member
+explicit Person(int idx) // int ctor
+: name(nameFromIdx(idx)) {}
+…
+private:
+std::string name;
+};
+```
+
+- Типы `short`, `long`, `std::size_t` и т.п. уходят в шаблонный конструктор, как и в `logAndAdd`.
+- Кроме того, компилятор сам генерирует copy и move конструкторы (Item 17), и они тоже участвуют в перегрузке:
+
+cpp
+
+```cpp
+class Person {
+public:
+template<typename T> // perfect forwarding ctor
+explicit Person(T&& n)
+: name(std::forward<T>(n)) {}
+explicit Person(int idx); // int ctor
+Person(const Person& rhs); // copy ctor
+// (compiler-generated)
+Person(Person&& rhs); // move ctor
+… // (compiler-generated)
+};
+```
+
+#### Копирование неконстантного lvalue
+
+cpp
+
+```cpp
+Person p("Nancy");
+auto cloneOfP(p); // create new Person from p;
+// this won't compile!
+```
+
+**Почему:**
+
+- `p` это неконстантный lvalue.
+- Шаблон инстанцируется как `Person(Person&)`, точное совпадение.
+- Copy-конструктор требует `const Person&`, то есть добавления `const`.
+- Точное совпадение лучше, поэтому вызывается шаблон. Он пытается инициализировать `std::string` объектом `Person`, и получается ошибка.
+
+cpp
+
+```cpp
+class Person {
+public:
+explicit Person(Person& n) // instantiated from
+: name(std::forward<Person&>(n)) {} // perfect-forwarding
+// template
+explicit Person(int idx); // as before
+Person(const Person& rhs); // copy ctor
+… // (compiler-generated)
+};
+```
+
+#### Копирование константного объекта
+
+cpp
+
+```cpp
+const Person cp("Nancy"); // object is now const
+auto cloneOfP(cp); // calls copy constructor!
+```
+
+Теперь у обоих кандидатов одинаковая сигнатура. По правилу C++ при равенстве побеждает обычная (нешаблонная) функция, то есть copy-конструктор.
+
+cpp
+
+```cpp
+class Person {
+public:
+explicit Person(const Person& n); // instantiated from
+// template
+Person(const Person& rhs); // copy ctor
+// (compiler-generated)
+…
+};
+```
+
+### 5. Наследование усугубляет проблему
+
+cpp
+
+```cpp
+class SpecialPerson: public Person {
+public:
+SpecialPerson(const SpecialPerson& rhs) // copy ctor; calls
+: Person(rhs) // base class
+{ … } // forwarding ctor!
+SpecialPerson(SpecialPerson&& rhs) // move ctor; calls
+: Person(std::move(rhs)) // base class
+{ … } // forwarding ctor!
+};
+```
+
+Здесь в базовый класс передаётся аргумент типа `SpecialPerson`. Для шаблона это точное совпадение лучше, чем преобразование к `Person`, поэтому копирующий и перемещающий конструкторы производного класса вызывают не copy/move базового класса, а его perfect-forwarding конструктор. Код не компилируется, так как у `std::string` нет конструктора от `SpecialPerson`.
+
+### 6. Что делать, если нужна и пересылка, и особая обработка некоторых типов
+
+Есть несколько способов, им посвящён **Item 27** (следующий).
+
+### Things to Remember (итог)
+
+- Перегрузка по универсальной ссылке почти всегда приводит к тому, что шаблонная перегрузка вызывается чаще, чем ожидается.
+- Perfect-forwarding конструкторы особенно проблемны:
+    - для неконстантных lvalue они лучше подходят, чем copy-конструктор;
+    - они перехватывают вызовы copy/move конструкторов базового класса из производного.
