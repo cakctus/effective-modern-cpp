@@ -2095,6 +2095,8 @@ auto r = pow(readFromDB("x"), readFromDB("y")); // runtime
 
 ### Проблема
 
+`mutable` позволяет изменять поле класса даже внутри `const`-метода или у `const`-объекта.
+
 `const` функция = "только чтение" по логике. Но если внутри есть **кэширование** (mutable поля), то два потока, читающие "одновременно", на самом деле могут **одновременно писать** в один и тот же mutable-член. Это data race → undefined behavior, даже если снаружи функция выглядит как read-only.
 
 
@@ -4029,6 +4031,7 @@ public:
     Widget() = default;
 
     // Через std::move - СТАНДАРТНЫЙ способ
+    // тут Widget&& rhs это lvalue даже если пришол rvalue
     Widget(Widget&& rhs) : s(std::move(rhs.s)) {
         ++moveCtorCalls;
     }
@@ -4781,3 +4784,678 @@ SpecialPerson(SpecialPerson&& rhs) // move ctor; calls
 - Perfect-forwarding конструкторы особенно проблемны:
     - для неконстантных lvalue они лучше подходят, чем copy-конструктор;
     - они перехватывают вызовы copy/move конструкторов базового класса из производного.
+
+# **Item 27. Familiarize yourself with alternatives to overloading on universal references (Альтернативы перегрузке универсальных ссылок Universal References)**
+
+**Главная идея:** универсальные ссылки (`T&&`) в шаблонных функциях могут перехватывать вызовы, предназначенные для других перегрузок. Это особенно опасно для конструкторов.
+
+Автор рассматривает пять способов решения этой проблемы.
+
+## **1. Отказ от перегрузки (Abandon overloading)**
+
+Вместо перегрузки использовать разные имена функций.
+
+Например:
+
+```cpp
+logAndAddName(name);
+logAndAddNameIdx(index);
+```
+
+**Суть:**
+
+- Не возникает конфликта между перегрузками.
+- Компилятору не приходится выбирать между универсальной ссылкой и другими вариантами.
+- Не подходит для конструкторов, поскольку их имена определяются языком (`Person`).
+
+## **2. Передача через const T& (Pass by const T&)**
+
+Вместо универсальной ссылки использовать обычную константную ссылку.
+
+Пример:
+
+```cpp
+#include <iostream>
+#include <string>
+
+class Person
+{
+public:
+    explicit Person(const std::string& n)
+        : name(n)
+    {
+    }
+
+    explicit Person(int idx)
+        : name(nameFromIdx(idx))
+    {
+    }
+
+private:
+    std::string name;
+
+    static std::string nameFromIdx(int idx)
+    {
+        return "Person_" + std::to_string(idx);
+    }
+};
+
+int main()
+{
+    Person p1("John");
+    Person p2(10);
+
+    return 0;
+}
+```
+
+**Суть:**
+
+- Тип аргумента известен заранее.
+- Нет универсального перехвата аргументов.
+- Может потребоваться создание временного объекта `std::string`.
+- Проще понимать и отлаживать.
+
+## **3. Передача по значению (Pass by value)**
+
+Иногда передача по значению оказывается эффективнее, чем ожидается.
+
+Оригинальный код автора:
+
+```cpp
+class Person {
+public:
+    explicit Person(std::string n) // replaces T&& ctor; see
+        : name(std::move(n)) {} // Item 41 for use of std::move
+
+    explicit Person(int idx) // as before
+        : name(nameFromIdx(idx)) {}
+
+private:
+    std::string name;
+};
+```
+
+Полный пример для компиляции (C++11):
+
+```cpp
+#include <iostream>
+#include <string>
+#include <utility>
+
+class Person
+{
+public:
+    explicit Person(std::string n)
+        : name(std::move(n))
+    {
+    }
+
+    explicit Person(int idx)
+        : name(nameFromIdx(idx))
+    {
+    }
+
+    void print() const
+    {
+        std::cout << name << '\n';
+    }
+
+private:
+    std::string name;
+
+    static std::string nameFromIdx(int idx)
+    {
+        return "Person_" + std::to_string(idx);
+    }
+};
+
+int main()
+{
+    Person p1("John");
+    Person p2(10);
+
+    p1.print();
+    p2.print();
+
+    return 0;
+}
+```
+
+**Что происходит:**
+
+1. Аргумент копируется или перемещается в параметр `n`.
+2. `std::move(n)` позволяет переместить строку в `name`.
+3. Для строковых аргументов используется конструктор со `std::string`.
+4. Для целочисленных аргументов используется конструктор с `int`.
+
+## **4. Tag Dispatch**
+
+Важная техника C++ Templates
+
+Tag Dispatch позволяет использовать перегрузку вместе с универсальными ссылками, не создавая проблем выбора перегрузки.
+
+Автор использует пример `logAndAdd`.
+
+### **4.1. Исходная функция**
+
+Оригинальный код:
+
+```cpp
+#include <set>
+#include <string>
+#include <utility>
+#include <chrono>
+
+std::multiset<std::string> names;
+
+template<typename T>
+void logAndAdd(T&& name)
+{
+    auto now = std::chrono::system_clock::now();
+    log(now, "logAndAdd");
+    names.emplace(std::forward<T>(name));
+}
+```
+
+Здесь `log()` — вспомогательная функция автора, реализация которой в исходном фрагменте не приводится.
+
+### **4.2. Проблема с std::is_integral**
+
+Автор сначала предлагает:
+
+```cpp
+template<typename T>
+void logAndAdd(T&& name)
+{
+    logAndAddImpl(std::forward<T>(name), std::is_integral<T>());
+}
+```
+
+Проблема: если передать `int` как lvalue, тип `T` будет выведен как `int&`.
+
+`std::is_integral<int&>` возвращает `false`.
+
+Поэтому необходимо убрать ссылку.
+
+### **4.3. Исправленный вариант**
+
+Оригинальный код автора:
+
+```cpp
+template<typename T>
+void logAndAdd(T&& name)
+{
+    logAndAddImpl(std::forward<T>(name), std::is_integral<typename std::remove_reference<T>::type>());
+}
+```
+
+В C++14 можно короче:
+
+```cpp
+std::remove_reference_t<T>
+```
+
+### **4.4. Первая перегрузка logAndAddImpl**
+
+Оригинальный код:
+
+```cpp
+template<typename T>
+void logAndAddImpl(T&& name, std::false_type)
+{
+    auto now = std::chrono::system_clock::now();
+    log(now, "logAndAdd");
+    names.emplace(std::forward<T>(name));
+}
+```
+
+Она обрабатывает нецелочисленные типы.
+
+### **4.5. Вторая перегрузка**
+
+Оригинальный код:
+
+```cpp
+std::string nameFromIdx(int idx);
+
+void logAndAddImpl(int idx, std::true_type)
+{
+    logAndAdd(nameFromIdx(idx));
+}
+```
+
+Она обрабатывает целочисленные типы.
+
+### **4.6. Полный пример Tag Dispatch**
+
+C++11:
+
+```cpp
+#include <iostream>
+#include <set>
+#include <string>
+#include <utility>
+#include <chrono>
+#include <type_traits>
+
+std::multiset<std::string> names;
+
+void log(std::chrono::system_clock::time_point, const char*)
+{
+}
+
+std::string nameFromIdx(int idx)
+{
+    return "Person_" + std::to_string(idx);
+}
+
+template<typename T>
+void logAndAdd(T&& name);
+
+template<typename T>
+void logAndAddImpl(T&& name, std::false_type)
+{
+    auto now = std::chrono::system_clock::now();
+    log(now, "logAndAdd");
+    names.emplace(std::forward<T>(name));
+}
+
+void logAndAddImpl(int idx, std::true_type)
+{
+    logAndAdd(nameFromIdx(idx));
+}
+
+template<typename T>
+void logAndAdd(T&& name)
+{
+    logAndAddImpl(
+        std::forward<T>(name),
+        std::is_integral<typename std::remove_reference<T>::type>()
+    );
+}
+
+int main()
+{
+    std::string name = "John";
+    int index = 10;
+
+    logAndAdd(name);
+    logAndAdd(index);
+    logAndAdd("Alice");
+
+    for (const auto& item : names)
+    {
+        std::cout << item << '\n';
+    }
+
+    return 0;
+}
+```
+
+**Как это работает:**
+
+- `std::true_type` — маркер для целочисленного типа.
+- `std::false_type` — маркер для остальных типов.
+- Компилятор выбирает нужную перегрузку по типу второго аргумента.
+- `std::forward<T>` сохраняет категорию значения аргумента.
+
+Именно это называется Tag Dispatch.
+
+## **5. Ограничение шаблонов через std::enable_if**
+
+Tag Dispatch не решает все проблемы.
+
+Особенно это касается конструкторов `Person`, где компилятор может самостоятельно создавать copy и move constructors.
+
+Нужно сделать так, чтобы шаблонный конструктор вообще не участвовал в выборе, если переданный тип не подходит.
+
+Для этого используется `std::enable_if`.
+
+### **5.1. Базовая форма**
+
+Оригинальный код автора:
+
+```cpp
+class Person {
+public:
+    template<typename T,
+        typename = typename std::enable_if<condition>::type>
+    explicit Person(T&& n);
+
+private:
+    std::string name;
+};
+```
+
+`std::enable_if` разрешает существование шаблона только при выполнении условия.
+
+Если условие `false`, шаблон исключается из рассмотрения при выборе перегрузки.
+
+### **5.2. Проверка типа через std::is_same**
+
+Нужно запретить универсальному конструктору принимать сам `Person`.
+
+Автор предлагает:
+
+```cpp
+!std::is_same<Person, T>::value
+```
+
+Но этого недостаточно.
+
+Например:
+
+```cpp
+Person p("Nancy");
+auto cloneOfP(p);
+```
+
+При передаче lvalue тип `T` становится `Person&`.
+
+Поэтому `std::is_same<Person, Person&>` возвращает `false`.
+
+### **5.3. Использование std::decay**
+
+`std::decay` убирает:
+
+- Ссылки.
+    
+- `const`.
+    
+- `volatile`.
+    
+
+Оригинальное условие:
+
+```cpp
+!std::is_same<Person, typename std::decay<T>::type>::value
+```
+
+### **5.4. Конструктор C++11**
+
+Оригинальный код автора:
+
+```cpp
+class Person {
+public:
+    template<
+        typename T,
+        typename = typename std::enable_if<
+            !std::is_same<Person,
+                typename std::decay<T>::type
+            >::value
+        >::type
+    >
+    explicit Person(T&& n);
+
+private:
+    std::string name;
+};
+```
+
+### **5.5. Проблема наследования**
+
+Рассмотрим:
+
+```cpp
+class SpecialPerson : public Person {
+public:
+    SpecialPerson(const SpecialPerson& rhs)
+        : Person(rhs)
+    {
+    }
+
+    SpecialPerson(SpecialPerson&& rhs)
+        : Person(std::move(rhs))
+    {
+    }
+};
+```
+
+Проблема: `SpecialPerson` не является `Person` в смысле `std::is_same`.
+
+Универсальный конструктор `Person` снова перехватывает вызов.
+
+### **5.6. Использование std::is_base_of**
+
+Нужно исключить не только `Person`, но и все классы, унаследованные от `Person`.
+
+Оригинальный код автора:
+
+```cpp
+class Person {
+public:
+    template<
+        typename T,
+        typename = typename std::enable_if<
+            !std::is_base_of<Person,
+                typename std::decay<T>::type
+            >::value
+        >::type
+    >
+    explicit Person(T&& n);
+
+private:
+    std::string name;
+};
+```
+
+`std::is_base_of<Base, Derived>` проверяет, является ли один класс базовым для другого.
+
+### **5.7. Вариант C++14**
+
+Благодаря `std::enable_if_t` и `std::decay_t` код становится короче.
+
+Оригинальный код автора:
+
+```cpp
+class Person { // C++14
+public:
+    template<
+        typename T,
+        typename = std::enable_if_t<
+            !std::is_base_of<Person,
+                std::decay_t<T>
+            >::value
+        >
+    >
+    explicit Person(T&& n);
+
+private:
+    std::string name;
+};
+```
+
+## **6. Финальное решение автора**
+
+Теперь нужно решить обе проблемы:
+
+1. Не позволять универсальному конструктору перехватывать `Person` и его наследников.
+    
+2. Не позволять ему перехватывать целочисленные аргументы.
+    
+
+Для этого объединяются `std::is_base_of` и `std::is_integral`.
+
+Финальный вариант автора — C++14
+
+Оригинальный код:
+
+```cpp
+class Person {
+public:
+    template<
+        typename T,
+        typename = std::enable_if_t<
+            !std::is_base_of<Person, std::decay_t<T>>::value
+            &&
+            !std::is_integral<std::remove_reference_t<T>>::value
+        >
+    >
+    explicit Person(T&& n)
+        : name(std::forward<T>(n))
+    { … }
+
+    explicit Person(int idx)
+        : name(nameFromIdx(idx))
+    { … }
+
+    … // copy and move ctors, etc.
+
+private:
+    std::string name;
+};
+```
+
+`…` — пропуски в оригинальной книге, а не код C++.
+
+### **Полный пример для компиляции (C++14)**
+
+Ниже та же логика, но с реализацией вспомогательных частей:
+
+```cpp
+#include <iostream>
+#include <string>
+#include <utility>
+#include <type_traits>
+
+class Person
+{
+public:
+    template<
+        typename T,
+        typename = std::enable_if_t<
+            !std::is_base_of<Person, std::decay_t<T>>::value
+            &&
+            !std::is_integral<std::remove_reference_t<T>>::value
+        >
+    >
+    explicit Person(T&& n)
+        : name(std::forward<T>(n))
+    {
+        static_assert(
+            std::is_constructible<std::string, T>::value,
+            "Parameter n can't be used to construct a std::string"
+        );
+    }
+
+    explicit Person(int idx)
+        : name(nameFromIdx(idx))
+    {
+    }
+
+    Person(const Person&) = default;
+    Person(Person&&) = default;
+
+    void print() const
+    {
+        std::cout << name << '\n';
+    }
+
+private:
+    std::string name;
+
+    static std::string nameFromIdx(int idx)
+    {
+        return "Person_" + std::to_string(idx);
+    }
+};
+
+class SpecialPerson : public Person
+{
+public:
+    SpecialPerson(const SpecialPerson& rhs)
+        : Person(rhs)
+    {
+    }
+
+    SpecialPerson(SpecialPerson&& rhs)
+        : Person(std::move(rhs))
+    {
+    }
+};
+
+int main()
+{
+    Person p1("Nancy");
+    Person p2(10);
+
+    Person p3(p1);
+    Person p4(std::move(p2));
+
+    SpecialPerson sp1("Alice");
+    SpecialPerson sp2(sp1);
+    SpecialPerson sp3(std::move(sp1));
+
+    p1.print();
+    p3.print();
+    p4.print();
+    sp2.print();
+    sp3.print();
+
+    return 0;
+}
+```
+
+## **7. static_assert и std::is_constructible**
+
+У универсальных ссылок есть ещё один недостаток: сообщения об ошибках могут быть очень длинными и непонятными.
+
+Автор приводит пример:
+
+```
+Person p(u"Konrad Zuse");
+```
+
+Здесь передаётся строка `char16_t`, а `std::string` ожидает другой тип символов.
+
+Для проверки совместимости типов используется `std::is_constructible`.
+
+Оригинальный код автора:
+
+```
+static_assert(
+    std::is_constructible<std::string, T>::value,
+    "Parameter n can't be used to construct a std::string"
+);
+```
+
+**Суть:**
+
+- `std::is_constructible` проверяет возможность создания объекта заданного типа.
+    
+- `static_assert` проверяет условие во время компиляции.
+    
+- При нарушении условия появляется собственное сообщение об ошибке.
+    
+
+Однако автор предупреждает: поскольку `static_assert` находится в теле конструктора, а инициализация `name` происходит раньше, компилятор всё равно может сначала вывести длинные сообщения об ошибках.
+
+## **8. Сравнение всех подходов**
+
+|Подход|Perfect Forwarding|Сложность|
+|---|---|---|
+|Разные имена функций|Нет|Низкая|
+|`const T&`|Нет|Низкая|
+|Передача по значению|Нет|Низкая|
+|Tag Dispatch|Да|Средняя|
+|`std::enable_if`|Да|Высокая|
+
+## **9. Что нужно запомнить**
+
+1. Универсальные ссылки `T&&` могут перехватывать аргументы, предназначенные другим перегрузкам.
+2. Иногда проще отказаться от перегрузки и использовать разные имена функций.
+3. Передача по значению может быть эффективной, если объект всё равно нужно копировать.
+4. Tag Dispatch использует `std::true_type` и `std::false_type` для выбора реализации на этапе компиляции.
+5. `std::remove_reference` убирает ссылку из типа.
+    
+6. `std::decay` убирает ссылки и cv-квалификаторы.
+    
+7. `std::is_base_of` проверяет наследование.
+    
+8. `std::is_integral` проверяет, является ли тип целочисленным.
+    
+9. `std::enable_if` позволяет исключать шаблоны из рассмотрения при выборе перегрузки.
+    
+10. Perfect Forwarding повышает эффективность, но усложняет использование и сообщения об ошибках.
